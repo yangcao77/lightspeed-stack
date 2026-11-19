@@ -23,7 +23,11 @@ from authentication.interface import AuthTuple
 from authorization.middleware import authorize, is_admin
 from configuration import configuration
 from log import get_logger
-from models.api.requests.agents import ApproveWorkflowRequest, RunWorkflowRequest
+from models.api.requests.agents import (
+    ApproveWorkflowRequest,
+    RunAgentRequest,
+    RunWorkflowRequest,
+)
 from models.api.responses.error import InternalServerErrorResponse
 from models.config import Action
 from utils.endpoints import check_configuration_loaded
@@ -552,6 +556,89 @@ async def start_workflow_handler(
         ``Sunset`` headers when the caller used the deprecated
         ``credentials_secret`` field.
     """
+    return await submit_workflow(request, body, auth)
+
+
+def _agent_to_workflow_request(
+    raw: Any,
+) -> tuple[RunWorkflowRequest, dict[str, Any]]:
+    """Validate interpreted agent input and construct one workflow.
+
+    Parameters:
+        raw: Agent request before any workflow representation exists.
+
+    Returns:
+        The internal workflow request and agent run metadata.
+
+    Raises:
+        SubmissionRejected: Sanitized input errors, audited by the caller.
+    """
+    try:
+        body = RunAgentRequest.model_validate(raw)
+    except ValidationError as exc:
+        errors = [
+            {"loc": err["loc"], "type": err["type"]}
+            for err in exc.errors(
+                include_url=False, include_input=False, include_context=False
+            )
+        ]
+        raise SubmissionRejected(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {"validation_errors": errors},
+            reasons=(AuditReason.SHAPE_INVALID,),
+            paths=[json_pointer(*error["loc"]) for error in errors],
+        ) from None
+    step = body.model_dump(
+        exclude_unset=True, exclude={"conversation_id", "inference_provider"}
+    )
+    provider = None
+    agent_metadata: dict[str, Any] = {}
+    if body.conversation_id is not None:
+        agent_metadata["conversation_id"] = body.conversation_id
+    if body.inference_provider is not None:
+        selection = body.inference_provider
+        provider = {"name": selection.name, "model": selection.model}
+        step["inference_provider"] = provider
+        if selection.settings is not None:
+            agent_metadata["model_config"] = selection.settings.model_dump(
+                by_alias=True, exclude_none=True
+            )
+    step.update(name="agent", type="agent", output_key="result")
+    return (
+        RunWorkflowRequest(
+            definition={
+                "apiVersion": "v1",
+                "kind": "AgentWorkflow",
+                "metadata": {"name": body.agent},
+                "spec": {"steps": [step]},
+            },
+            provider=provider,
+            sandbox_image=None,
+            approval_policy=None,
+            session_id=None,
+        ),
+        agent_metadata,
+    )
+
+
+async def submit_workflow(
+    request: Request,
+    body: RunWorkflowRequest | RunAgentRequest | dict[str, Any],
+    auth: AuthTuple,
+) -> dict[str, Any] | JSONResponse:
+    """Submit execution through the shared validation and audit pipeline.
+
+    Both HTTP entry points authorize the caller before reaching this function.
+
+    Parameters:
+        request: Authorized HTTP request carrying resolved caller roles.
+        body: Internal workflow request or raw interpreted agent input.
+        auth: Trusted identity established by the authentication dependency.
+
+    Returns:
+        Accepted workflow identifier and initial status, with legacy headers
+        when applicable.
+    """
     user_id, username, _, _ = auth
 
     check_configuration_loaded(configuration)
@@ -568,7 +655,10 @@ async def start_workflow_handler(
     # workflow_denied for any pipeline rejection, workflow_start_failed when
     # start raises, workflow_authorized only after start returned.
     request_id = _request_id(request)
+    agent_metadata: Optional[dict[str, Any]] = None
     try:
+        if not isinstance(body, RunWorkflowRequest):
+            body, agent_metadata = _agent_to_workflow_request(body)
         prepared = _prepare_submission(
             body,
             principal=Principal(
@@ -609,6 +699,9 @@ async def start_workflow_handler(
             "mcp_servers": list(prepared.mcp_audit.catalog_names),
         },
     }
+    if agent_metadata is not None:
+        workflow_input.pop("session_id")
+        workflow_input.update(agent_metadata)
     workflow_id = await _start_audited(
         executor,
         workflow_input,

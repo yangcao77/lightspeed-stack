@@ -1,14 +1,13 @@
 """Request models for workflow endpoints.
 
-POST /v1/workflows/run is the only agent execution endpoint: a one-shot
-agent invocation is submitted as a one-step workflow definition (see the
-``RunWorkflowRequest.definition`` schema and the one-step ``agent`` /
-``result`` naming convention in cloud-agents).
+POST /v1/agent/run accepts exactly one agent step. POST /v1/workflows/run
+also supports multi-step workflows. Both use the same internal submission
+pipeline and the one-step ``agent`` / ``result`` naming convention.
 """
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.json_schema import SkipJsonSchema
 
 
@@ -38,7 +37,8 @@ class RunWorkflowRequest(BaseModel):
 
     provider: Optional[dict[str, Any]] = Field(
         None,
-        description="Default provider config: {name, model}. The stack chooses the credential; credentials_secret is rejected.",
+        description="Default provider config: {name, model}. "
+        "The stack chooses the credential; credentials_secret is rejected.",
     )
 
     sandbox_image: Optional[str] = Field(
@@ -76,6 +76,53 @@ class RunWorkflowRequest(BaseModel):
             None if the value is empty, otherwise the original value.
         """
         return value or None
+
+
+class AgentModelConfig(BaseModel):
+    """Optional sampling and output token settings from the Catalog agent."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    temperature: Optional[float] = Field(default=None, ge=0)
+    max_tokens: Optional[int] = Field(default=None, ge=0, alias="maxTokens")
+
+
+class AgentInferenceProvider(BaseModel):
+    """Agent provider selection with optional Catalog model settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    settings: Optional[AgentModelConfig] = Field(default=None, alias="modelConfig")
+
+
+class RunAgentRequest(BaseModel):
+    """Interpreted agent input for POST /v1/agent/run.
+
+    LCore constructs the workflow; callers cannot supply workflow fields.
+
+    Attributes:
+        agent: Catalog agent name.
+        prompt: User turn input.
+        instructions: Agent instructions from Catalog.
+        inference_provider: Selected provider/model; omission uses operator defaults.
+        spawn: Execution mode; omission preserves the runtime default.
+        tools: Configured tool identifiers.
+        output_schema: Structured output schema.
+        conversation_id: Logical chat conversation identity, preserved unchanged.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent: str = Field(min_length=1)
+    prompt: str = Field(min_length=1)
+    instructions: Optional[str] = None
+    inference_provider: Optional[AgentInferenceProvider] = None
+    spawn: Optional[Literal["none", "local", "ephemeral"]] = None
+    tools: Optional[list[str]] = None
+    output_schema: Optional[dict[str, Any]] = None
+    conversation_id: Optional[str] = None
 
 
 class ApproveWorkflowRequest(BaseModel):

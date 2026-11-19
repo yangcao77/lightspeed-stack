@@ -1,0 +1,289 @@
+"""HTTP tests for the dedicated single-agent endpoint."""
+
+import json
+import logging
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pytest_mock import MockerFixture
+
+from app.endpoints import agents, workflows
+from models.config import WorkflowEngineConfiguration
+from tests.unit.utils.auth_helpers import mock_authorization_resolvers
+
+
+def payload(provider: str = "openai") -> dict[str, Any]:
+    """Return a single mapped agent submission without credentials."""
+    return {
+        "agent": "legal",
+        "prompt": "Hello",
+        "instructions": "Legal instructions",
+        "spawn": "none",
+        "inference_provider": {"name": provider, "model": "test-model"},
+        "conversation_id": "conversation-1",
+    }
+
+
+@pytest.fixture(name="submission")
+def submission_fixture(mocker: MockerFixture) -> Any:
+    """Keep real validation while replacing the external execution consumer."""
+    mock_authorization_resolvers(mocker)
+    cfg = mocker.patch("app.endpoints.workflows.configuration")
+    cfg.workflow_engine_configuration = WorkflowEngineConfiguration(enabled=True)
+    cfg.inference.default_provider = "openai"
+    cfg.inference.default_model = "test-model"
+    cfg.spawner_configuration = None
+    cfg.mcp_servers = []
+    mocker.patch("app.endpoints.workflows.check_configuration_loaded")
+    executor = mocker.AsyncMock()
+    executor.start.return_value = "wf-agent-1"
+    mocker.patch("app.endpoints.workflows._get_executor", return_value=executor)
+    return executor
+
+
+@pytest.fixture(name="client")
+def client_fixture() -> TestClient:
+    """Mount the public route under its real API prefix."""
+    app = FastAPI()
+    app.include_router(agents.router, prefix="/v1")
+    app.include_router(workflows.router, prefix="/v1")
+    return TestClient(app)
+
+
+def test_new_endpoint_submits_with_trusted_identity(
+    client: TestClient, submission: Any
+) -> None:
+    """The agent route reaches the shared pipeline without an HTTP workflow hop."""
+    response = client.post("/v1/agent/run?user_id=user:default/alice", json=payload())
+    assert response.status_code == 202
+    assert response.json() == {"workflow_id": "wf-agent-1", "status": "running"}
+    sent = submission.start.await_args.args[0]
+    assert sent["user_id"] == "user:default/alice"
+    assert sent["conversation_id"] == "conversation-1"
+    assert "session_id" not in sent
+    assert sent["definition"]["spec"]["steps"][0]["prompt"] == "Hello"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "definition",
+        "session_id",
+        "provider",
+        "steps",
+        "name",
+        "type",
+        "output_key",
+        "sandbox_image",
+        "approval_policy",
+        "mcp_servers",
+        "handoffs",
+    ],
+)
+def test_agent_endpoint_rejects_workflow_and_capability_overrides(
+    client: TestClient, submission: Any, field: str
+) -> None:
+    """Only interpreted agent fields can enter through this endpoint."""
+    body = payload()
+    body[field] = {"credentials_secret": "forbidden"}
+    assert client.post("/v1/agent/run", json=body).status_code == 422
+    submission.start.assert_not_awaited()
+
+
+def test_legal_provider_is_not_claimed_supported(
+    client: TestClient, submission: Any
+) -> None:
+    """A compound Catalog model string is not an approved executor provider."""
+    response = client.post("/v1/agent/run", json=payload("vertex/gemini"))
+    assert response.status_code == 422
+    submission.start.assert_not_awaited()
+
+
+@pytest.mark.parametrize("include_credential", [False, True])
+def test_rejected_definition_is_sanitized_and_audited(
+    client: TestClient,
+    submission: Any,
+    caplog: pytest.LogCaptureFixture,
+    include_credential: bool,
+) -> None:
+    """Invalid single-agent submissions never echo sensitive input."""
+    caplog.set_level(logging.INFO)
+    body = payload()
+    body["prompt"] = "SENSITIVE_PROMPT"
+    body["definition"] = {"prompt": "SENSITIVE_PROMPT"}
+    if include_credential:
+        body["inference_provider"]["api_key"] = "SENSITIVE_CREDENTIAL"
+    response = client.post("/v1/agent/run", json=body)
+    assert response.status_code == 422
+    assert "SENSITIVE_PROMPT" not in response.text
+    assert "SENSITIVE_CREDENTIAL" not in response.text
+    audits = [
+        r.getMessage() for r in caplog.records if r.name.endswith("workflow.audit")
+    ]
+    assert len(audits) == 1
+    assert json.loads(audits[0])["event"] == "workflow_denied"
+    assert "SENSITIVE_PROMPT" not in audits[0]
+    assert "SENSITIVE_CREDENTIAL" not in audits[0]
+    submission.start.assert_not_awaited()
+
+
+def test_step_provider_overrides_configured_run_defaults(
+    client: TestClient, submission: Any
+) -> None:
+    """An agent request needs only the selected step's inference provider."""
+    cfg = workflows.configuration
+    cfg.inference.default_provider = "anthropic"
+    cfg.inference.default_model = "configured-default-model"
+    body = payload()
+    assert "provider" not in body
+    response = client.post("/v1/agent/run", json=body)
+    assert response.status_code == 202
+    sent = submission.start.await_args.args[0]
+    assert sent["provider"]["name"] == "openai"
+    assert sent["provider"]["model"] == "test-model"
+    assert sent["definition"]["spec"]["steps"][0]["inference_provider"] == {
+        "name": "openai",
+        "model": "test-model",
+    }
+
+
+def test_step_provider_is_resolved_through_the_governed_catalog(
+    client: TestClient, submission: Any
+) -> None:
+    """Nested selection retains the same operator catalog enforcement."""
+    workflows.configuration.workflow_engine_configuration = (
+        WorkflowEngineConfiguration.model_validate(
+            {
+                "enabled": True,
+                "providers": [
+                    {
+                        "name": "selected-openai",
+                        "executor_type": "openai",
+                        "allowed_models": ["test-model"],
+                    },
+                    {"name": "configured-claude", "executor_type": "anthropic"},
+                ],
+                "default_provider": "configured-claude",
+                "default_model": "configured-default-model",
+            }
+        )
+    )
+    response = client.post("/v1/agent/run", json=payload("selected-openai"))
+    assert response.status_code == 202
+    sent = submission.start.await_args.args[0]
+    assert sent["provider"] == {"name": "openai", "model": "test-model"}
+    assert sent["authz_context"]["provider"] == "selected-openai"
+
+
+def test_controller_builds_one_workflow_from_flat_agent_info(
+    client: TestClient, submission: Any
+) -> None:
+    """Workflow-owned fields are supplied by LCore, not by RHDH."""
+    body = payload()
+    body["tools"] = ["search"]
+    body["output_schema"] = {"type": "object"}
+    response = client.post("/v1/agent/run", json=body)
+    assert response.status_code == 202
+    sent = submission.start.await_args.args[0]
+    assert sent["definition"] == {
+        "apiVersion": "v1",
+        "kind": "AgentWorkflow",
+        "metadata": {"name": "legal"},
+        "spec": {
+            "steps": [
+                {
+                    "agent": "legal",
+                    "prompt": "Hello",
+                    "instructions": "Legal instructions",
+                    "spawn": "none",
+                    "tools": ["search"],
+                    "output_schema": {"type": "object"},
+                    "inference_provider": {"name": "openai", "model": "test-model"},
+                    "name": "agent",
+                    "type": "agent",
+                    "output_key": "result",
+                }
+            ]
+        },
+    }
+    assert sent["conversation_id"] == "conversation-1"
+    assert "session_id" not in sent
+
+
+def test_agent_openapi_describes_flat_interpreted_input(client: TestClient) -> None:
+    """API documentation describes agent fields rather than a workflow envelope."""
+    schema = client.get("/openapi.json").json()["paths"]["/v1/agent/run"]["post"][
+        "requestBody"
+    ]["content"]["application/json"]["schema"]
+    assert set(schema["required"]) == {"agent", "prompt"}
+    assert schema["properties"]["agent"]["type"] == "string"
+    assert "inference_provider" in schema["properties"]
+    assert "definition" not in schema["properties"]
+    assert "conversation_id" in schema["properties"]
+    assert "session_id" not in schema["properties"]
+    assert schema["additionalProperties"] is False
+
+
+def test_non_object_agent_input_is_sanitized_and_audited(
+    client: TestClient, submission: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Malformed JSON bodies cannot echo private prompts or bypass denial auditing."""
+    caplog.set_level(logging.INFO)
+    response = client.post("/v1/agent/run", json=["SENSITIVE_PROMPT"])
+    assert response.status_code == 422
+    assert "SENSITIVE_PROMPT" not in response.text
+    audits = [r for r in caplog.records if r.name.endswith("workflow.audit")]
+    assert len(audits) == 1
+    assert json.loads(audits[0].getMessage())["event"] == "workflow_denied"
+    submission.start.assert_not_awaited()
+
+
+def test_controller_preserves_omitted_spawn(
+    client: TestClient, submission: Any, mocker: MockerFixture
+) -> None:
+    """Workflow construction keeps omission for Cloud Agents to resolve."""
+    workflows.configuration.spawner_configuration = mocker.Mock(
+        sandbox_image="test-sandbox:latest"
+    )
+    body = payload()
+    body.pop("spawn")
+    response = client.post("/v1/agent/run", json=body)
+    assert response.status_code == 202
+    sent = submission.start.await_args.args[0]
+    assert "spawn" not in sent["definition"]["spec"]["steps"][0]
+
+
+def test_agent_preserves_catalog_model_config(
+    client: TestClient, submission: Any
+) -> None:
+    """Carry settings alongside provider selection without adding workflow fields."""
+    body = payload()
+    body["inference_provider"]["modelConfig"] = {"temperature": 0, "maxTokens": 512}
+    response = client.post("/v1/agent/run", json=body)
+    assert response.status_code == 202
+    sent = submission.start.await_args.args[0]
+    assert sent["model_config"] == {"temperature": 0, "maxTokens": 512}
+    assert sent["definition"]["spec"]["steps"][0]["inference_provider"] == {
+        "name": "openai",
+        "model": "test-model",
+    }
+
+
+@pytest.mark.parametrize(
+    "settings", [{"maxTokens": 1.5}, {"temperature": -1}, {"maxTokens": "512"}]
+)
+def test_agent_rejects_invalid_model_config(
+    client: TestClient, submission: Any, settings: dict[str, Any]
+) -> None:
+    """Reject invalid settings without dispatching a workflow."""
+    body = payload()
+    body["inference_provider"]["modelConfig"] = settings
+    response = client.post("/v1/agent/run", json=body)
+    assert response.status_code == 422
+    assert response.json()["detail"]["validation_errors"][0]["loc"][:2] == [
+        "inference_provider",
+        "modelConfig",
+    ]
+    submission.start.assert_not_awaited()

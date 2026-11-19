@@ -11491,6 +11491,139 @@
                 }
             }
         },
+        "/v1/agent/run": {
+            "post": {
+                "tags": [
+                    "agents"
+                ],
+                "summary": "Run Agent Handler",
+                "description": "Build a single-agent workflow from interpreted input and submit it.\n\nParameters:\n    request: HTTP request carrying the resolved caller authorization.\n    body: Interpreted agent fields and optional conversation identity.\n    auth: Trusted caller identity from the authentication dependency.\n\nReturns:\n    Execution identifier and initial status after accepted submission.",
+                "operationId": "run_agent_handler_v1_agent_run_post",
+                "requestBody": {
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "properties": {
+                                    "agent": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "title": "Agent"
+                                    },
+                                    "prompt": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "title": "Prompt"
+                                    },
+                                    "instructions": {
+                                        "anyOf": [
+                                            {
+                                                "type": "string"
+                                            },
+                                            {
+                                                "type": "null"
+                                            }
+                                        ],
+                                        "title": "Instructions"
+                                    },
+                                    "inference_provider": {
+                                        "anyOf": [
+                                            {
+                                                "$ref": "#/components/schemas/AgentInferenceProvider"
+                                            },
+                                            {
+                                                "type": "null"
+                                            }
+                                        ]
+                                    },
+                                    "spawn": {
+                                        "anyOf": [
+                                            {
+                                                "type": "string",
+                                                "enum": [
+                                                    "none",
+                                                    "local",
+                                                    "ephemeral"
+                                                ]
+                                            },
+                                            {
+                                                "type": "null"
+                                            }
+                                        ],
+                                        "title": "Spawn"
+                                    },
+                                    "tools": {
+                                        "anyOf": [
+                                            {
+                                                "items": {
+                                                    "type": "string"
+                                                },
+                                                "type": "array"
+                                            },
+                                            {
+                                                "type": "null"
+                                            }
+                                        ],
+                                        "title": "Tools"
+                                    },
+                                    "output_schema": {
+                                        "anyOf": [
+                                            {
+                                                "additionalProperties": true,
+                                                "type": "object"
+                                            },
+                                            {
+                                                "type": "null"
+                                            }
+                                        ],
+                                        "title": "Output Schema"
+                                    },
+                                    "conversation_id": {
+                                        "anyOf": [
+                                            {
+                                                "type": "string"
+                                            },
+                                            {
+                                                "type": "null"
+                                            }
+                                        ],
+                                        "title": "Conversation Id"
+                                    }
+                                },
+                                "additionalProperties": false,
+                                "type": "object",
+                                "required": [
+                                    "agent",
+                                    "prompt"
+                                ],
+                                "title": "Body",
+                                "description": "Interpreted agent input for POST /v1/agent/run.\n\nLCore constructs the workflow; callers cannot supply workflow fields.\n\nAttributes:\n    agent: Catalog agent name.\n    prompt: User turn input.\n    instructions: Agent instructions from Catalog.\n    inference_provider: Selected provider/model; omission uses operator defaults.\n    spawn: Execution mode; omission preserves the runtime default.\n    tools: Configured tool identifiers.\n    output_schema: Structured output schema.\n    conversation_id: Logical chat conversation identity, preserved unchanged."
+                            }
+                        }
+                    },
+                    "required": true
+                },
+                "responses": {
+                    "202": {
+                        "description": "Successful Response",
+                        "content": {
+                            "application/json": {
+                                "schema": {}
+                            }
+                        }
+                    },
+                    "422": {
+                        "description": "Validation Error",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/HTTPValidationError"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/v1/workflows/run": {
             "post": {
                 "tags": [
@@ -12380,6 +12513,38 @@
                 "title": "AgentExtension",
                 "description": "A declaration of a protocol extension supported by an Agent."
             },
+            "AgentInferenceProvider": {
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "title": "Name"
+                    },
+                    "model": {
+                        "type": "string",
+                        "minLength": 1,
+                        "title": "Model"
+                    },
+                    "modelConfig": {
+                        "anyOf": [
+                            {
+                                "$ref": "#/components/schemas/AgentModelConfig"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ]
+                    }
+                },
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                    "name",
+                    "model"
+                ],
+                "title": "AgentInferenceProvider",
+                "description": "Agent provider selection with optional Catalog model settings."
+            },
             "AgentInterface": {
                 "properties": {
                     "transport": {
@@ -12408,6 +12573,38 @@
                 ],
                 "title": "AgentInterface",
                 "description": "Declares a combination of a target URL and a transport protocol for interacting with the agent.\nThis allows agents to expose the same functionality over multiple transport mechanisms."
+            },
+            "AgentModelConfig": {
+                "properties": {
+                    "temperature": {
+                        "anyOf": [
+                            {
+                                "type": "number",
+                                "minimum": 0.0
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Temperature"
+                    },
+                    "maxTokens": {
+                        "anyOf": [
+                            {
+                                "type": "integer",
+                                "minimum": 0.0
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "title": "Maxtokens"
+                    }
+                },
+                "additionalProperties": false,
+                "type": "object",
+                "title": "AgentModelConfig",
+                "description": "Optional sampling and output token settings from the Catalog agent."
             },
             "AgentProvider": {
                 "properties": {
