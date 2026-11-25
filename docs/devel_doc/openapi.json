@@ -11607,7 +11607,9 @@
                         "description": "Successful Response",
                         "content": {
                             "application/json": {
-                                "schema": {}
+                                "schema": {
+                                    "$ref": "#/components/schemas/RunAgentResponse"
+                                }
                             }
                         }
                     },
@@ -21784,6 +21786,26 @@
                 "type": "object",
                 "title": "RlsapiV1Terminal",
                 "description": "Terminal output from rlsapi v1 context.\n\nAttributes:\n    output: The textual contents of the terminal read on the client machine."
+            },
+            "RunAgentResponse": {
+                "properties": {
+                    "workflow_id": {
+                        "type": "string",
+                        "title": "Workflow Id"
+                    },
+                    "status": {
+                        "type": "string",
+                        "const": "running",
+                        "title": "Status"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "workflow_id",
+                    "status"
+                ],
+                "title": "RunAgentResponse",
+                "description": "Identifier and initial status of the submitted workflow."
             },
             "RunWorkflowRequest": {
                 "properties": {

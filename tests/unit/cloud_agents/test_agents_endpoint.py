@@ -9,7 +9,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
 
-from app.endpoints import agents, workflows
+from app.endpoints import agent, workflows
+from models.api.requests.agents import RunWorkflowRequest
 from models.config import WorkflowEngineConfiguration
 from tests.unit.utils.auth_helpers import mock_authorization_resolvers
 
@@ -47,9 +48,25 @@ def submission_fixture(mocker: MockerFixture) -> Any:
 def client_fixture() -> TestClient:
     """Mount the public route under its real API prefix."""
     app = FastAPI()
-    app.include_router(agents.router, prefix="/v1")
+    app.include_router(agent.router, prefix="/v1")
     app.include_router(workflows.router, prefix="/v1")
     return TestClient(app)
+
+
+def test_agent_translates_before_workflow_submission(
+    client: TestClient, mocker: MockerFixture
+) -> None:
+    """Only the translated workflow and its metadata reach shared submission."""
+    mock_authorization_resolvers(mocker)
+    submit = mocker.patch.object(agent, "submit_workflow")
+    submit.return_value = {"workflow_id": "wf-1", "status": "running"}
+    response = client.post("/v1/agent/run", json=payload())
+    assert response.status_code == 202
+    submit.assert_awaited_once()
+    workflow = submit.await_args.args[1]
+    assert isinstance(workflow, RunWorkflowRequest)
+    assert workflow.definition["spec"]["steps"][0]["agent"] == "legal"
+    assert submit.await_args.kwargs["metadata"] == {"conversation_id": "conversation-1"}
 
 
 def test_new_endpoint_submits_with_trusted_identity(
@@ -186,6 +203,7 @@ def test_controller_builds_one_workflow_from_flat_agent_info(
     body["output_schema"] = {"type": "object"}
     response = client.post("/v1/agent/run", json=body)
     assert response.status_code == 202
+    submission.start.assert_awaited_once()
     sent = submission.start.await_args.args[0]
     assert sent["definition"] == {
         "apiVersion": "v1",
@@ -212,11 +230,11 @@ def test_controller_builds_one_workflow_from_flat_agent_info(
     assert "session_id" not in sent
 
 
-def test_agent_openapi_describes_flat_interpreted_input(client: TestClient) -> None:
-    """API documentation describes agent fields rather than a workflow envelope."""
-    schema = client.get("/openapi.json").json()["paths"]["/v1/agent/run"]["post"][
-        "requestBody"
-    ]["content"]["application/json"]["schema"]
+def test_agent_openapi_contract(client: TestClient) -> None:
+    """Document the interpreted agent request and the accepted workflow response."""
+    document = client.get("/openapi.json").json()
+    operation = document["paths"]["/v1/agent/run"]["post"]
+    schema = operation["requestBody"]["content"]["application/json"]["schema"]
     assert set(schema["required"]) == {"agent", "prompt"}
     assert schema["properties"]["agent"]["type"] == "string"
     assert "inference_provider" in schema["properties"]
@@ -224,6 +242,10 @@ def test_agent_openapi_describes_flat_interpreted_input(client: TestClient) -> N
     assert "conversation_id" in schema["properties"]
     assert "session_id" not in schema["properties"]
     assert schema["additionalProperties"] is False
+    accepted = operation["responses"]["202"]["content"]["application/json"]["schema"]
+    assert accepted["$ref"] == "#/components/schemas/RunAgentResponse"
+    response_schema = document["components"]["schemas"]["RunAgentResponse"]
+    assert set(response_schema["required"]) == {"workflow_id", "status"}
 
 
 def test_non_object_agent_input_is_sanitized_and_audited(

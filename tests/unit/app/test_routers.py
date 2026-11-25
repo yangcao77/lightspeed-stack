@@ -10,7 +10,7 @@ from starlette.routing import BaseRoute
 
 from app.endpoints import (
     a2a,
-    agents,
+    agent,
     authorized,
     config,
     conversations_v1,
@@ -125,7 +125,7 @@ def test_include_routers() -> None:
 
     # are all routers added?
     assert len(app.routers) == 29
-    assert agents.router in app.get_routers()
+    assert agent.router in app.get_routers()
     assert root.router in app.get_routers()
     assert info.router in app.get_routers()
     assert models.router in app.get_routers()
@@ -169,7 +169,7 @@ def test_check_prefixes() -> None:
 
     # are all routers added?
     assert len(app.routers) == 29
-    assert app.get_router_prefix(agents.router) == "/v1"
+    assert app.get_router_prefix(agent.router) == "/v1"
     assert app.get_router_prefix(root.router) == ""
     assert app.get_router_prefix(info.router) == "/v1"
     assert app.get_router_prefix(models.router) == "/v1"

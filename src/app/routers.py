@@ -5,8 +5,8 @@ from fastapi import FastAPI
 from app.endpoints import (
     # A2A (Agent-to-Agent) protocol support
     a2a,
+    agent,
     agent_tools,
-    agents,
     authorized,
     config,
     conversations_v1,
@@ -84,7 +84,7 @@ def include_routers(app: FastAPI) -> None:
 
     # Dedicated single-agent entry point and general workflow orchestration.
     app.include_router(agent_tools.router, prefix="/v1")
-    app.include_router(agents.router, prefix="/v1")
+    app.include_router(agent.router, prefix="/v1")
     app.include_router(workflows.router, prefix="/v1")
 
     # A2A (Agent-to-Agent) protocol endpoint
