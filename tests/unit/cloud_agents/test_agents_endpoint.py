@@ -280,16 +280,17 @@ def test_controller_preserves_omitted_spawn(
 def test_agent_preserves_catalog_model_config(
     client: TestClient, submission: Any
 ) -> None:
-    """Carry settings alongside provider selection without adding workflow fields."""
+    """The workflow step owns the settings for its selected inference provider."""
     body = payload()
     body["inference_provider"]["modelConfig"] = {"temperature": 0, "maxTokens": 512}
     response = client.post("/v1/agent/run", json=body)
     assert response.status_code == 202
     sent = submission.start.await_args.args[0]
-    assert sent["model_config"] == {"temperature": 0, "maxTokens": 512}
+    assert "model_config" not in sent
     assert sent["definition"]["spec"]["steps"][0]["inference_provider"] == {
         "name": "openai",
         "model": "test-model",
+        "modelConfig": {"temperature": 0, "maxTokens": 512},
     }
 
 

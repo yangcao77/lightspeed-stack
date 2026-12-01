@@ -58,11 +58,9 @@ def _agent_to_workflow_request(
     if body.inference_provider is not None:
         selection = body.inference_provider
         provider = {"name": selection.name, "model": selection.model}
-        step["inference_provider"] = provider
-        if selection.settings is not None:
-            agent_metadata["model_config"] = selection.settings.model_dump(
-                by_alias=True, exclude_none=True
-            )
+        step["inference_provider"] = selection.model_dump(
+            by_alias=True, exclude_none=True
+        )
     step.update(name="agent", type="agent", output_key="result")
     return (
         RunWorkflowRequest(
