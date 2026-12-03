@@ -59,6 +59,11 @@ from workflow.mcp import (
 )
 from workflow.policy import Principal, authorize_workflow_submission
 from workflow.spawner_factory import build_spawner
+from workflow.streaming import (
+    STREAM_RESPONSES,
+    WorkflowStreamingResponse,
+    WorkflowTextChannel,
+)
 from workflow.submission_guard import (
     SubmissionRejected,
     reject_forbidden_caller_fields,
@@ -492,9 +497,9 @@ async def _start_audited(
     executor: Any,
     workflow_input: dict[str, Any],
     *,
-    user_id: str,
-    request_id: str,
+    request: Request,
     prepared: PreparedSubmission,
+    channel: WorkflowTextChannel | None = None,
 ) -> str:
     """Start the workflow and write its single audit record.
 
@@ -508,9 +513,9 @@ async def _start_audited(
     Parameters:
         executor: The workflow executor.
         workflow_input: Input handed to ``executor.start``.
-        user_id: Identifier from the auth layer.
-        request_id: Audit-safe request identifier.
+        request: Authorized HTTP request used to correlate the audit record.
         prepared: The prepared submission (audit-safe provider and MCP facts).
+        channel: Optional live answer channel for the submitting HTTP client.
 
     Returns:
         The workflow identifier.
@@ -518,10 +523,17 @@ async def _start_audited(
     Raises:
         HTTPException: Generic 500 when ``executor.start`` raises.
     """
+    user_id = workflow_input["user_id"]
+    request_id = _request_id(request)
     provider = prepared.audit_provider
     mcp_audit = prepared.mcp_audit
     try:
-        workflow_id = str(await executor.start(workflow_input))
+        if channel is None:
+            workflow_id = str(await executor.start(workflow_input))
+        else:
+            workflow_id = str(
+                await executor.start(workflow_input, on_text=channel.on_text)
+            )
     except Exception:  # pylint: disable=broad-exception-caught
         record_start_failed(
             user_id=user_id,
@@ -539,7 +551,7 @@ async def _start_audited(
     record_authorized(
         user_id=user_id,
         request_id=request_id,
-        status=status.HTTP_202_ACCEPTED,
+        status=status.HTTP_202_ACCEPTED if channel is None else status.HTTP_200_OK,
         workflow_id=workflow_id,
         provider=provider,
         mcp_servers=mcp_audit.catalog_names,
@@ -552,13 +564,14 @@ async def _start_audited(
     "/workflows/run",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=None,
+    responses=STREAM_RESPONSES,
 )
 @authorize(Action.WORKFLOW_START)
 async def start_workflow_handler(
     request: Request,
     body: RunWorkflowRequest,
     auth: Annotated[AuthTuple, Depends(get_auth_dependency())],
-) -> dict[str, Any] | JSONResponse:
+) -> dict[str, Any] | JSONResponse | WorkflowStreamingResponse:
     """Start a new workflow execution.
 
     Parameters:
@@ -567,7 +580,8 @@ async def start_workflow_handler(
         auth: Authentication tuple (used by middleware).
 
     Returns:
-        Workflow ID and initial status. A response carrying ``Deprecation`` and
+        An event stream when requested, otherwise workflow ID and initial status.
+        A response carrying ``Deprecation`` and
         ``Sunset`` headers when the caller used the deprecated
         ``credentials_secret`` field.
     """
@@ -582,7 +596,7 @@ async def submit_workflow(
     auth: AuthTuple,
     *,
     metadata: dict[str, Any],
-) -> dict[str, Any] | JSONResponse:
+) -> dict[str, Any] | JSONResponse | WorkflowStreamingResponse:
     """Submit execution through the shared validation and audit pipeline.
 
     Both HTTP entry points authorize the caller before reaching this function.
@@ -597,7 +611,7 @@ async def submit_workflow(
         Accepted workflow identifier and initial status, with legacy headers
         when applicable.
     """
-    user_id, username, _, _ = auth
+    user_id = auth[0]
 
     check_configuration_loaded(configuration)
     executor = _get_executor()
@@ -613,6 +627,16 @@ async def submit_workflow(
     # workflow_denied for any pipeline rejection, workflow_start_failed when
     # start raises, workflow_authorized only after start returned.
     try:
+        if (
+            body.streaming
+            and Action.WORKFLOW_VIEW not in request.state.authorized_actions
+        ):
+            raise SubmissionRejected(
+                status.HTTP_403_FORBIDDEN,
+                "Viewing workflow results requires workflow_view permission.",
+                reasons=(AuditReason.POLICY_DENIED,),
+                paths=("/streaming",),
+            )
         prepared = _prepare_submission(
             body,
             principal=Principal(
@@ -638,31 +662,39 @@ async def submit_workflow(
         "mcp_servers": prepared.mcp_servers,
         "authz_context": {
             "user_id": user_id,
-            "username": username,
+            "username": auth[1],
             "provider": resolved.catalog_name,
             "credential_ref": resolved.credential_ref,
             "mcp_servers": list(prepared.mcp_audit.catalog_names),
         },
     }
-    workflow_id = await _start_audited(
-        executor,
-        workflow_input,
-        user_id=user_id,
-        request_id=_request_id(request),
-        prepared=prepared,
-    )
+    channel = WorkflowTextChannel() if body.streaming else None
+    try:
+        workflow_id = await _start_audited(
+            executor,
+            workflow_input,
+            request=request,
+            prepared=prepared,
+            channel=channel,
+        )
+    except BaseException:
+        if channel is not None:
+            channel.close()
+        raise
 
-    logger.info(
-        "Workflow started: id=%s, user=%s",
-        workflow_id,
-        username,
+    logger.info("Workflow started: id=%s, user=%s", workflow_id, auth[1])
+    headers = (
+        {"Deprecation": LEGACY_DEPRECATION, "Sunset": LEGACY_SUNSET}
+        if resolved.legacy_credentials_secret
+        else {}
     )
-
-    if resolved.legacy_credentials_secret:
+    if channel is not None:
+        return WorkflowStreamingResponse(workflow_id, executor, channel, headers)
+    if headers:
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
             content={"workflow_id": workflow_id, "status": "running"},
-            headers={"Deprecation": LEGACY_DEPRECATION, "Sunset": LEGACY_SUNSET},
+            headers=headers,
         )
     return {"workflow_id": workflow_id, "status": "running"}
 

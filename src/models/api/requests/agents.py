@@ -26,6 +26,7 @@ class RunWorkflowRequest(BaseModel):
         sandbox_image: Default sandbox image for ephemeral steps.
         approval_policy: Optional approval policy.
         session_id: Optional caller-provided ID grouping related workflow runs.
+        streaming: Stream workflow responses as server-sent events.
     """
 
     definition: dict[str, Any] = Field(
@@ -54,6 +55,12 @@ class RunWorkflowRequest(BaseModel):
     session_id: Optional[str] = Field(
         None,
         description="Caller-provided ID grouping related workflow runs.",
+    )
+
+    streaming: bool = Field(
+        False,
+        strict=True,
+        description="Stream workflow responses as server-sent events.",
     )
 
     # Not part of the API (so not in the docstring, which becomes the schema
@@ -111,6 +118,7 @@ class RunAgentRequest(BaseModel):
         tools: Configured tool identifiers.
         output_schema: Structured output schema.
         conversation_id: Logical chat conversation identity, preserved unchanged.
+        streaming: Stream agent responses as server-sent events.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -123,6 +131,9 @@ class RunAgentRequest(BaseModel):
     tools: Optional[list[str]] = None
     output_schema: Optional[dict[str, Any]] = None
     conversation_id: Optional[str] = None
+    streaming: bool = Field(
+        False, strict=True, description="Stream agent responses as server-sent events."
+    )
 
 
 class ApproveWorkflowRequest(BaseModel):

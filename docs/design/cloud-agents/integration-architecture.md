@@ -261,12 +261,46 @@ graph TB
 
 | Endpoint | Method | Purpose |
 |---|---|---|
+| `/v1/agent/run` | POST | Start a single agent workflow |
 | `/v1/workflows/run` | POST | Start a workflow (multi-step, or one-step for one-shot agent runs) |
 | `/v1/workflows/{id}` | GET | Get workflow status |
 | `/v1/workflows/{id}/approve` | POST | Approve a paused step |
 | `/v1/workflows/{id}/cancel` | POST | Cancel a workflow |
 | `/v1/workflows/{id}/transcripts` | GET | Get step transcripts |
 | `/v1/agent-tools` | GET | List registered tools |
+
+### Streaming an answer
+
+Both run endpoints accept an optional top-level boolean `streaming`. Omit it or
+send `false` for the existing HTTP 202 JSON receipt. A caller with
+`workflow_start` and `workflow_view` can request HTTP 200 Server-Sent Events:
+
+```sh
+curl -N "$BASE_URL/v1/agent/run" \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"agent":"legal","prompt":"Explain software licenses.","spawn":"none","streaming":true}'
+```
+
+Each SSE `data:` line is a JSON object with `event` and `data` keys.
+`workflow.started` carries the workflow ID. A plain-text answer arrives in
+`response.delta` events with the workflow ID, step output key, one-based attempt
+number, and text delta. Accumulate text separately for each step and attempt.
+For example:
+
+```text
+data: {"event":"response.delta","data":{"workflow_id":"wf-123","output_key":"result","attempt":1,"delta":"Hello"}}
+```
+
+The final `workflow.completed`, `workflow.failed`, `workflow.cancelled`, or
+`workflow.paused` event contains the stored status and steps. Read structured
+results from those steps. An approval pause ends the current stream. Closing
+the connection leaves the submitted workflow running. Use
+`GET /v1/workflows/{id}` to retrieve its status after a disconnect or
+`stream.error`. Validation and authorization errors retain their HTTP statuses.
+
+Live text requires the streaming-capable Cloud Agents runner and, for
+`spawn: ephemeral`, a streaming-capable sandbox image. Older sandbox images
+can return their final JSON result without intermediate deltas.
 
 ## Workflow Transcript Contract
 

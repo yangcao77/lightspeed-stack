@@ -14,6 +14,7 @@ from models.api.requests.agents import RunAgentRequest, RunWorkflowRequest
 from models.api.responses.successful.agents import RunAgentResponse
 from models.config import Action
 from workflow.audit import AuditReason, json_pointer
+from workflow.streaming import STREAM_RESPONSES, WorkflowStreamingResponse
 from workflow.submission_guard import SubmissionRejected
 
 router = APIRouter(tags=["agents"])
@@ -49,7 +50,8 @@ def _agent_to_workflow_request(
             paths=[json_pointer(*error["loc"]) for error in errors],
         ) from None
     step = body.model_dump(
-        exclude_unset=True, exclude={"conversation_id", "inference_provider"}
+        exclude_unset=True,
+        exclude={"conversation_id", "inference_provider", "streaming"},
     )
     provider = None
     agent_metadata: dict[str, Any] = {}
@@ -74,13 +76,17 @@ def _agent_to_workflow_request(
             sandbox_image=None,
             approval_policy=None,
             session_id=None,
+            streaming=body.streaming,
         ),
         agent_metadata,
     )
 
 
 @router.post(
-    "/agent/run", status_code=status.HTTP_202_ACCEPTED, response_model=RunAgentResponse
+    "/agent/run",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=RunAgentResponse,
+    responses=STREAM_RESPONSES,
 )
 @authorize(Action.WORKFLOW_START)
 async def run_agent_handler(
@@ -88,7 +94,7 @@ async def run_agent_handler(
     # Validate inside the audited pipeline so errors never echo raw inputs.
     body: Annotated[SkipValidation[RunAgentRequest], Body()],
     auth: Annotated[AuthTuple, Depends(get_auth_dependency())],
-) -> dict[str, Any] | JSONResponse:
+) -> dict[str, Any] | JSONResponse | WorkflowStreamingResponse:
     """Build a single-agent workflow from interpreted input and submit it.
 
     Parameters:
@@ -97,7 +103,7 @@ async def run_agent_handler(
         auth: Trusted caller identity from the authentication dependency.
 
     Returns:
-        Execution identifier and initial status after accepted submission.
+        Event stream when requested, otherwise the execution ID and initial status.
     """
     try:
         workflow, metadata = _agent_to_workflow_request(body)

@@ -1,18 +1,21 @@
 """HTTP tests for the dedicated single-agent endpoint."""
 
+import asyncio
 import json
 import logging
 from typing import Any
 
 import pytest
+from cloud_agents.workflow.executor.base import WorkflowStatus
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pytest_mock import MockerFixture
 
 from app.endpoints import agent, workflows
 from models.api.requests.agents import RunWorkflowRequest
-from models.config import WorkflowEngineConfiguration
+from models.config import Action, WorkflowEngineConfiguration
 from tests.unit.utils.auth_helpers import mock_authorization_resolvers
+from workflow.streaming import WorkflowTextChannel
 
 
 def payload(provider: str = "openai") -> dict[str, Any]:
@@ -310,3 +313,140 @@ def test_agent_rejects_invalid_model_config(
         "modelConfig",
     ]
     submission.start.assert_not_awaited()
+
+
+@pytest.mark.parametrize("route", ["/v1/agent/run", "/v1/workflows/run"])
+def test_run_streams_answer_and_terminal_result(
+    route: str, client: TestClient, submission: Any, mocker: MockerFixture
+) -> None:
+    """Either controller sends buffered and in-flight deltas before the stored outcome."""
+    body = payload()
+    if route == "/v1/workflows/run":
+        body = {
+            "definition": {
+                "apiVersion": "v1",
+                "kind": "AgentWorkflow",
+                "metadata": {"name": "legal"},
+                "spec": {
+                    "steps": [
+                        {
+                            "name": "agent",
+                            "type": "agent",
+                            "spawn": "none",
+                            "prompt": "Hello",
+                        }
+                    ]
+                },
+            }
+        }
+    body["streaming"] = True
+    mocker.patch("workflow.streaming._STATUS_INTERVAL", 0.01)
+    result = {"result": {"status": "completed", "output": {"response": "Hello"}}}
+
+    async def start(workflow_input: dict[str, Any], *, on_text: Any) -> str:
+        """Emit text before returning the receipt to cover fast model calls."""
+        assert "streaming" not in workflow_input["definition"]["spec"]["steps"][0]
+        await on_text("result", 1, "He")
+        return "wf-stream"
+
+    async def get_status(workflow_id: str) -> WorkflowStatus:
+        """Race the last delta against the final status read."""
+        await submission.start.await_args.kwargs["on_text"]("result", 1, "llo")
+        return WorkflowStatus(workflow_id, "completed", steps=result, is_terminal=True)
+
+    submission.start.side_effect = start
+    submission.get_status.side_effect = get_status
+    response = client.post(route, json=body)
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+    frames = [
+        json.loads(line[6:])
+        for line in response.iter_lines()
+        if line.startswith("data: ")
+    ]
+    assert [f["event"] for f in frames] == [
+        "workflow.started",
+        "response.delta",
+        "response.delta",
+        "workflow.completed",
+    ]
+    assert [f["data"]["delta"] for f in frames[1:3]] == ["He", "llo"]
+    assert all(f["data"]["workflow_id"] == "wf-stream" for f in frames)
+    assert frames[-1]["data"]["steps"] == result
+    submission.start.assert_awaited_once()
+
+
+def test_stream_requires_permission_to_view_answer(
+    client: TestClient, submission: Any, mocker: MockerFixture
+) -> None:
+    """A caller who can only start workflows cannot read model text through the stream."""
+    resolvers = mocker.patch("authorization.middleware.get_authorization_resolvers")
+    roles, access = mocker.AsyncMock(), mocker.Mock()
+    roles.resolve_roles.return_value = set()
+    access.check_access.return_value = True
+    access.get_actions.return_value = {Action.WORKFLOW_START}
+    resolvers.return_value = roles, access
+    response = client.post("/v1/agent/run", json={**payload(), "streaming": True})
+    assert response.status_code == 403
+    submission.start.assert_not_awaited()
+    assert (
+        client.post("/v1/agent/run", json={**payload(), "streaming": False}).status_code
+        == 202
+    )
+    assert submission.start.await_args.kwargs == {}
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_streaming_requires_boolean(
+    client: TestClient, submission: Any, value: Any
+) -> None:
+    """Reject ambiguous streaming options before starting a workflow."""
+    assert (
+        client.post("/v1/agent/run", json={**payload(), "streaming": value}).status_code
+        == 422
+    )
+    submission.start.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", ["paused", "failed", "cancelled"])
+def test_stream_closes_with_persisted_workflow_status(
+    client: TestClient, submission: Any, mocker: MockerFixture, status: str
+) -> None:
+    """Paused and unsuccessful workflows have explicit final frames."""
+    mocker.patch("workflow.streaming._STATUS_INTERVAL", 0.01)
+    submission.get_status.return_value = WorkflowStatus(
+        "wf-agent-1", status, is_terminal=status != "paused"
+    )
+    response = client.post("/v1/agent/run", json={**payload(), "streaming": True})
+    last = json.loads(response.text.rstrip().splitlines()[-1][6:])
+    assert last == {
+        "event": "workflow." + status,
+        "data": {"workflow_id": "wf-agent-1", "status": status, "steps": {}},
+    }
+
+
+def test_status_lookup_error_ends_stream_without_private_details(
+    client: TestClient, submission: Any, mocker: MockerFixture
+) -> None:
+    """A post-start failure leaves the workflow ID usable for status retrieval."""
+    mocker.patch("workflow.streaming._STATUS_INTERVAL", 0.01)
+    submission.get_status.side_effect = RuntimeError("PRIVATE_STATUS_DETAILS")
+    response = client.post("/v1/agent/run", json={**payload(), "streaming": True})
+    assert '"event": "stream.error"' in response.text
+    assert "PRIVATE_STATUS_DETAILS" not in response.text
+    assert submission.start.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_disconnect_releases_a_blocked_producer() -> None:
+    """The workflow can finish independently if the SSE reader disconnects."""
+    channel = WorkflowTextChannel()
+    async with asyncio.timeout(1):
+        for _ in range(int(channel.receiver.statistics().max_buffer_size)):
+            await channel.on_text("result", 1, "delta")
+        pending = asyncio.create_task(channel.on_text("result", 1, "blocked"))
+        await asyncio.sleep(0)
+        assert not pending.done()
+        channel.close()
+        await pending
+        await channel.on_text("result", 1, "after disconnect")

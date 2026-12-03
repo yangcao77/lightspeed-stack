@@ -11497,7 +11497,7 @@
                     "agents"
                 ],
                 "summary": "Run Agent Handler",
-                "description": "Build a single-agent workflow from interpreted input and submit it.\n\nParameters:\n    request: HTTP request carrying the resolved caller authorization.\n    body: Interpreted agent fields and optional conversation identity.\n    auth: Trusted caller identity from the authentication dependency.\n\nReturns:\n    Execution identifier and initial status after accepted submission.",
+                "description": "Build a single-agent workflow from interpreted input and submit it.\n\nParameters:\n    request: HTTP request carrying the resolved caller authorization.\n    body: Interpreted agent fields and optional conversation identity.\n    auth: Trusted caller identity from the authentication dependency.\n\nReturns:\n    Event stream when requested, otherwise the execution ID and initial status.",
                 "operationId": "run_agent_handler_v1_agent_run_post",
                 "requestBody": {
                     "content": {
@@ -11587,6 +11587,12 @@
                                             }
                                         ],
                                         "title": "Conversation Id"
+                                    },
+                                    "streaming": {
+                                        "type": "boolean",
+                                        "title": "Streaming",
+                                        "description": "Stream agent responses as server-sent events.",
+                                        "default": false
                                     }
                                 },
                                 "additionalProperties": false,
@@ -11596,7 +11602,7 @@
                                     "prompt"
                                 ],
                                 "title": "Body",
-                                "description": "Interpreted agent input for POST /v1/agent/run.\n\nLCore constructs the workflow; callers cannot supply workflow fields.\n\nAttributes:\n    agent: Catalog agent name.\n    prompt: User turn input.\n    instructions: Agent instructions from Catalog.\n    inference_provider: Selected provider/model; omission uses operator defaults.\n    spawn: Execution mode; omission preserves the runtime default.\n    tools: Configured tool identifiers.\n    output_schema: Structured output schema.\n    conversation_id: Logical chat conversation identity, preserved unchanged."
+                                "description": "Interpreted agent input for POST /v1/agent/run.\n\nLCore constructs the workflow; callers cannot supply workflow fields.\n\nAttributes:\n    agent: Catalog agent name.\n    prompt: User turn input.\n    instructions: Agent instructions from Catalog.\n    inference_provider: Selected provider/model; omission uses operator defaults.\n    spawn: Execution mode; omission preserves the runtime default.\n    tools: Configured tool identifiers.\n    output_schema: Structured output schema.\n    conversation_id: Logical chat conversation identity, preserved unchanged.\n    streaming: Stream agent responses as server-sent events."
                             }
                         }
                     },
@@ -11609,6 +11615,16 @@
                             "application/json": {
                                 "schema": {
                                     "$ref": "#/components/schemas/RunAgentResponse"
+                                }
+                            }
+                        }
+                    },
+                    "200": {
+                        "description": "Workflow events when streaming is true.",
+                        "content": {
+                            "text/event-stream": {
+                                "schema": {
+                                    "type": "string"
                                 }
                             }
                         }
@@ -11632,7 +11648,7 @@
                     "workflows"
                 ],
                 "summary": "Start Workflow Handler",
-                "description": "Start a new workflow execution.\n\nParameters:\n    request: FastAPI request (used by middleware).\n    body: Workflow definition and configuration.\n    auth: Authentication tuple (used by middleware).\n\nReturns:\n    Workflow ID and initial status. A response carrying ``Deprecation`` and\n    ``Sunset`` headers when the caller used the deprecated\n    ``credentials_secret`` field.",
+                "description": "Start a new workflow execution.\n\nParameters:\n    request: FastAPI request (used by middleware).\n    body: Workflow definition and configuration.\n    auth: Authentication tuple (used by middleware).\n\nReturns:\n    An event stream when requested, otherwise workflow ID and initial status.\n    A response carrying ``Deprecation`` and\n    ``Sunset`` headers when the caller used the deprecated\n    ``credentials_secret`` field.",
                 "operationId": "start_workflow_handler_v1_workflows_run_post",
                 "requestBody": {
                     "content": {
@@ -11650,6 +11666,16 @@
                         "content": {
                             "application/json": {
                                 "schema": {}
+                            }
+                        }
+                    },
+                    "200": {
+                        "description": "Workflow events when streaming is true.",
+                        "content": {
+                            "text/event-stream": {
+                                "schema": {
+                                    "type": "string"
+                                }
                             }
                         }
                     },
@@ -21864,6 +21890,12 @@
                         ],
                         "title": "Session Id",
                         "description": "Caller-provided ID grouping related workflow runs."
+                    },
+                    "streaming": {
+                        "type": "boolean",
+                        "title": "Streaming",
+                        "description": "Stream workflow responses as server-sent events.",
+                        "default": false
                     }
                 },
                 "type": "object",
@@ -21871,7 +21903,7 @@
                     "definition"
                 ],
                 "title": "RunWorkflowRequest",
-                "description": "Request body for POST /v1/workflows/run.\n\nA one-shot agent invocation is a one-step workflow: a definition with a\nsingle agent step using the ``agent`` / ``result`` naming convention.\nOne-step workflows take exactly the same path as multi-step workflows\n(normalization, executor selection, status, cancellation, transcripts,\npersistence).\n\nAttributes:\n    definition: Workflow definition (same schema as cloud-agents YAML).\n    provider: Default LLM provider config for all steps.\n    sandbox_image: Default sandbox image for ephemeral steps.\n    approval_policy: Optional approval policy.\n    session_id: Optional caller-provided ID grouping related workflow runs."
+                "description": "Request body for POST /v1/workflows/run.\n\nA one-shot agent invocation is a one-step workflow: a definition with a\nsingle agent step using the ``agent`` / ``result`` naming convention.\nOne-step workflows take exactly the same path as multi-step workflows\n(normalization, executor selection, status, cancellation, transcripts,\npersistence).\n\nAttributes:\n    definition: Workflow definition (same schema as cloud-agents YAML).\n    provider: Default LLM provider config for all steps.\n    sandbox_image: Default sandbox image for ephemeral steps.\n    approval_policy: Optional approval policy.\n    session_id: Optional caller-provided ID grouping related workflow runs.\n    streaming: Stream workflow responses as server-sent events."
             },
             "SQLiteDatabaseConfiguration": {
                 "properties": {
